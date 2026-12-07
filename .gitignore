@@ -3,3 +3,5 @@
 .export/
 .itchio/
 .steam/
+tools/install_start_menu_entries.sh
+*.gd

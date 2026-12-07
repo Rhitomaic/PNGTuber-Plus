@@ -577,6 +577,9 @@ func moveSpriteMenu(delta):
 #UNAMED BUT THIS IS THE MICROPHONE MENU BUTTON
 func _on_button_pressed():
 	$ControlPanel/MicInputSelect.visible = !$ControlPanel/MicInputSelect.visible
+	if $ControlPanel/MicInputSelect.visible:
+		#Devices can be plugged in or removed while the app is running.
+		$ControlPanel/MicInputSelect.showMicMenu()
 	settingsMenu.visible = false
 
 

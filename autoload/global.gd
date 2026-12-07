@@ -32,6 +32,19 @@ var blinkTick = 0
 
 var currentMicrophone = null
 
+#The input the user picked. "Default" follows the system input device.
+var micDevice = "Default"
+#The device currently applied to the AudioServer. This can be "Default" while
+#the picked device is unplugged.
+var micAppliedDevice = "Default"
+var micDeviceList = PackedStringArray()
+var micFallback = false
+var micRestarting = false
+var micWatchdogTime = 0.0
+
+#How often the input device list is checked for devices coming and going.
+const MIC_WATCHDOG_INTERVAL = 1.0
+
 var speaking = false
 var spectrum
 var volume = 0
@@ -44,7 +57,7 @@ var senseLimit = 0.0
 signal startSpeaking
 signal stopSpeaking
 
-var micResetTime = 180
+var micResetTime = 30
 
 var updatePusherNode = null
 
@@ -52,40 +65,126 @@ var rand = RandomNumberGenerator.new()
 
 func _ready():
 	spectrum = AudioServer.get_bus_effect_instance(1, 1)
-	
+
 	if !Saving.settings.has("useStreamDeck"):
 		Saving.settings["useStreamDeck"] = false
-	
+
 	if Saving.settings.has("secondsToMicReset"):
 		Global.micResetTime = Saving.settings["secondsToMicReset"]
 	else:
-		Saving.settings["secondsToMicReset"] = 180
-		
+		Saving.settings["secondsToMicReset"] = micResetTime
+
+	#Linux audio drivers can silently stop an input stream, so it has to be
+	#reconnected from time to time. Don't let that interval get too long.
+	micResetTime = int(clampf(float(micResetTime), 5.0, 60.0))
+	Saving.settings["secondsToMicReset"] = micResetTime
+
+	micDevice = AudioServer.input_device
+	if micDevice.is_empty():
+		micDevice = "Default"
+	micAppliedDevice = micDevice
+	micDeviceList = AudioServer.get_input_device_list()
+
 	createMicrophone()
 
 func createMicrophone():
+	if micRestarting or is_instance_valid(currentMicrophone):
+		return
+
 	var playa = AudioStreamPlayer.new()
 	var mic = AudioStreamMicrophone.new()
 	playa.stream = mic
 	playa.autoplay = true
 	playa.bus = "MIC"
+	playa.add_to_group("microphone")
 	add_child(playa)
+	if !playa.playing:
+		playa.play()
 	currentMicrophone = playa
 	await get_tree().create_timer(micResetTime).timeout
 	if currentMicrophone != playa:
 		return
+	restartMicrophone()
+
+func restartMicrophone():
+	if micRestarting:
+		return
+	micRestarting = true
 	deleteAllMics()
 	currentMicrophone = null
+	#Give the old playback time to release the audio input before reconnecting.
 	await get_tree().create_timer(0.25).timeout
+	micRestarting = false
 	createMicrophone()
 
 func deleteAllMics():
 	for child in get_children():
-		child.queue_free()
+		if child.is_in_group("microphone"):
+			child.queue_free()
+
+func setMicrophoneDevice(deviceName):
+	micDevice = deviceName
+	if micDevice.is_empty():
+		micDevice = "Default"
+	micDeviceList = AudioServer.get_input_device_list()
+	_syncMicrophoneDevice()
+	restartMicrophone()
+
+func _syncMicrophoneDevice():
+	var devices = AudioServer.get_input_device_list()
+	var listChanged = !_sameDeviceList(devices, micDeviceList)
+	micDeviceList = devices
+
+	var desired = micDevice
+	if desired != "Default" and !devices.has(desired):
+		#The picked device is gone. Fall back to the system default so the
+		#input stream keeps working until it is plugged back in.
+		desired = "Default"
+
+	var wasFallback = micFallback
+	micFallback = desired != micDevice
+
+	if desired != micAppliedDevice:
+		AudioServer.input_device = desired
+		micAppliedDevice = desired
+		listChanged = true
+
+	if wasFallback != micFallback:
+		listChanged = true
+		if micFallback:
+			pushUpdate("Microphone \"" + micDevice + "\" disconnected. Using default input.")
+		else:
+			pushUpdate("Microphone \"" + micDevice + "\" reconnected.")
+
+	return listChanged
+
+func _sameDeviceList(a, b):
+	if a.size() != b.size():
+		return false
+	for device in a:
+		if !b.has(device):
+			return false
+	return true
+
+func updateMicrophone(delta):
+	micWatchdogTime += delta
+	if micWatchdogTime < MIC_WATCHDOG_INTERVAL:
+		return
+	micWatchdogTime = 0.0
+
+	if _syncMicrophoneDevice():
+		#Linux/PipeWire rebuilds its audio graph when a device comes or goes and
+		#the old input stream can go silent without ever reporting an error.
+		restartMicrophone()
+		return
+
+	if !is_instance_valid(currentMicrophone) or !currentMicrophone.playing:
+		restartMicrophone()
 
 
 func _process(delta):
 	animationTick += 1
+	updateMicrophone(delta)
 	
 	volume = spectrum.get_magnitude_for_frequency_range(20, 20000).length()
 	if currentMicrophone != null:
